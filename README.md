@@ -12,6 +12,7 @@
 | 🔒 Database | read-only (`sqlite3 -readonly`), the exceptions are `--vacuum` and the legacy cleanup |
 | 📦 Export | every session is exported to `BACKUP` **before** it is deleted |
 | 🛰️ Remote backup | with `BACKUP_REMOTE`, the full database copy before `--vacuum`/`--cleanup-legacy` goes over SSH/rsync |
+| 🧪 Vacuum stage | with `VACUUM_STAGE`, a temporary compacted copy can live on another filesystem (e.g. scratch) when the DB disk is too small |
 | 🧬 Schemas | works with both opencode **v1** (`session`/`message`/`part`) and **v2** (`session_v2`/`session_message`/`session_part`) |
 
 ---
@@ -67,7 +68,7 @@ Dry run. To delete: ./oc-prune-db.sh --apply
 | `NEWEST` / `OLDEST` | 📅 | date of the youngest / oldest session |
 | `DELETE` | 🗑️ | how many sessions `--apply` would remove |
 | `MB` | 💾 | event + message/part data of that directory in the database (`-` while sizes are not computed yet) |
-| `NOTE` | 🏷️ | `missing` = directory no longer exists, `outside` = outside of `ROOT` |
+| `NOTE` | 🏷️ | `missing` = directory no longer exists, `purge` = below `PURGE_ROOTS`, `worktree` = below `WORKTREE_ROOTS`, `outside` = outside of `ROOT` |
 
 ### 📈 Besides the table
 
@@ -86,14 +87,22 @@ Dry run. To delete: ./oc-prune-db.sh --apply
 
 1. 🕰️ **Default**: sessions older than `DAYS` (default **30**) – but the `MIN` (default **3**)
    youngest sessions of each directory always stay.
-2. 🚫 **Missing directory**: if the directory is gone, **nothing is kept** – not even
+2. 🌿 **Worktrees**: directories below `WORKTREE_ROOTS` (colon-separated, empty = off)
+   use `WORKTREE_DAYS` (default **1**) and `WORKTREE_MIN` (default **0**) instead: all
+   sessions older than one day are deleted, none are kept.
+3. 🧨 **Purge**: directories below `PURGE_ROOTS` (colon-separated, empty = off) are
+   always deleted completely – regardless of age and without keeping a minimum. This
+   has priority over the worktree and default rules.
+4. 🚫 **Missing directory**: if the directory is gone, **nothing is kept** – not even
    recent sessions.
-3. 🧬 On top of that the **subagent sessions** of those directories are removed, because
+5. 🧬 On top of that the **subagent sessions** of those directories are removed, because
    the session tables have no `CASCADE` on `parent_id`.
-4. 🧹 In a database that opencode **v2** migrated in place, deleting through the v2 CLI
+6. 🧹 In a database that opencode **v2** migrated in place, deleting through the v2 CLI
    leaves the old V1 rows (`session`, `message`, `part`) behind. `--apply` therefore
    removes the V1 copy of every deleted session subtree as well; rows of sessions that
    were already deleted in v2 are removed separately with `--cleanup-legacy`.
+
+Priority in the table and target list: **missing → purge → worktree → default**.
 
 ---
 
@@ -119,7 +128,7 @@ that differ. Steps in **bold** are the ones that change something.
 1. 🛑 `pgrep -x opencode` / `pgrep -x opencode2` – abort with code 1 while an instance runs
 2. abort if a **V1 → V2 migration is still running** (the `kv` state is not `completed`)
 3. `Export to: $BACKUP`, create the directory
-4. build the target list (rule 2 and rule 1), subagents of missing directories first
+4. build the target list (rules 1–3), subagents of missing directories first
 5. **per session**: `opencode export <id>` (v1) or `opencode session export <id>` (v2)
    `> $BACKUP/<directory>/<id>.json` → an empty export **aborts** the run →
    `opencode session delete <id>`
@@ -155,19 +164,28 @@ that differ. Steps in **bold** are the ones that change something.
      is compared on both sides
 3. **space check**: the filesystem of the database must have the **expected compacted
    size** (live pages + a safety margin: 10 %, at least 256 MiB) free – not 2× the
-   file size, because we use `VACUUM INTO`; otherwise abort
-4. **if that check fails and a terminal is attached**: the question
+   file size, because we use `VACUUM INTO`
+4. **if that check fails and `VACUUM_STAGE` is set**: the stage must already exist, be
+   writable, lie on a **different filesystem** than the database and have the expected
+   compacted size free. On success the copy is written there, verified, then installed
+   as described below
+5. **otherwise, if a terminal is attached**: the question
    `Do it via the backup target? [y/N]` – on `y` the compacted copy is written to
-   `$BACKUP` and copied back over the database ([details](#when-the-disk-is-too-small)),
-   on `n` the run stops without changing anything. The local space is checked
-   against the **actual** size of the compacted copy: `cp` truncates the database
-   first, so it fits as long as `compacted ≤ file + free`
-5. `PRAGMA wal_checkpoint(TRUNCATE)` – abort if the WAL stays non-empty
-6. `PRAGMA integrity_check` on the database
-7. **`VACUUM INTO '$DB.vac'`** – a copy, the original is untouched if anything fails
-8. `PRAGMA integrity_check` on the copy, then the **swap**: `mv` over `$DB`, the old
-   `-wal`/`-shm` are removed, `journal_mode=wal` is restored
-9. `before`, `after` and what was freed
+   `$BACKUP` and installed ([details](#when-the-disk-is-too-small)), on `n` the run
+   stops without changing anything. The local space is checked against the **actual**
+   size of the compacted copy: if the DB filesystem can hold it, the copy is placed
+   next to the DB and swapped atomically; otherwise `cp` overwrites the database after
+   truncating it, so it fits as long as `compacted ≤ file + free`
+6. `PRAGMA wal_checkpoint(TRUNCATE)` – abort if the WAL stays non-empty
+7. `PRAGMA integrity_check` on the database
+8. **`VACUUM INTO`** – either `$DB.vac`, `$VACUUM_STAGE/vacuum-<ts>.db` or
+   `$BACKUP/vacuum-<ts>.db`; the original is untouched if anything fails
+9. `PRAGMA integrity_check` on the copy, then the **swap**: `mv` over `$DB` if the copy
+   was written next to it, otherwise copy to `$DB.vac` for an atomic swap when space
+   allows, or `cp` over `$DB` as the in-place fallback; the old `-wal`/`-shm` are
+   removed, `journal_mode=wal` is restored. Verified staging copies stay until the
+   database passed `integrity_check`, then are removed
+10. `before`, `after` and what was freed
 
 ### The combinations
 
@@ -212,15 +230,21 @@ by `oc_augment_missing` in both scripts.
 ## ⚙️ Configuration
 
 **Precedence: environment variable → `.env` → default.** Read as `ROOT`, `DAYS`, `MIN`,
-`BACKUP`, `BACKUP_REMOTE`, `DB`, `ONLY`, `SIZES`, `SIZE_CACHE`, `OC_BIN`.
+`WORKTREE_ROOTS`, `WORKTREE_DAYS`, `WORKTREE_MIN`, `PURGE_ROOTS`, `BACKUP`,
+`BACKUP_REMOTE`, `VACUUM_STAGE`, `DB`, `ONLY`, `SIZES`, `SIZE_CACHE`, `OC_BIN`.
 
 | Variable | 🟢 Default | 📝 Meaning |
 |---|---|---|
 | `ROOT` | `$HOME/Code` | root that gets scanned; rows outside get `outside` |
 | `DAYS` | `30` | sessions older than that are candidates for deletion |
 | `MIN` | `3` | this many youngest sessions stay per directory |
+| `WORKTREE_ROOTS` | *(empty)* | colon-separated absolute prefixes treated as worktrees; empty disables the rule |
+| `WORKTREE_DAYS` | `1` | sessions below `WORKTREE_ROOTS` older than that are deleted |
+| `WORKTREE_MIN` | `0` | this many youngest sessions stay per worktree directory |
+| `PURGE_ROOTS` | *(empty)* | colon-separated absolute prefixes that are always deleted completely, regardless of age or `MIN`; takes precedence over the worktree rule |
 | `BACKUP` | `$HOME/opencode-export` | receives the exports of deleted sessions **and** (with `--vacuum`/`--cleanup-legacy`, if no `BACKUP_REMOTE`) the full database copy `opencode-<timestamp>.db`; the directory must already exist |
 | `BACKUP_REMOTE` | *(empty)* | `[user@]host:/absolute/path` – with `--vacuum`/`--cleanup-legacy` the full database copy is uploaded there via `ssh`/`rsync` instead of `$BACKUP` (no local temporary copy); exports still go to `$BACKUP` |
+| `VACUUM_STAGE` | *(empty)* | existing directory on a **different filesystem** for a temporary compacted copy when the database filesystem is too small; if the final in-place copy fails, the verified copy stays there until the problem is fixed |
 | `DB` | `~/.local/share/opencode/opencode.db` | opencode database |
 | `ONLY` | *(empty)* | work on this directory (and everything below) only |
 | `SIZES` | `1` | `0` skips the size computation (the `MB` column stays `-`) |
@@ -233,7 +257,12 @@ by `oc_augment_missing` in both scripts.
 ```
 BACKUP=$HOME/opencode-export
 #BACKUP_REMOTE=user@host:/path/to/backup
+#VACUUM_STAGE=/scratch/oc-prune
+#PURGE_ROOTS=/path/to/project-to-purge
 #ONLY=/home/user/projects/demo-app
+#WORKTREE_ROOTS=/home/user/worktrees:/mnt/worktrees
+#WORKTREE_DAYS=1
+#WORKTREE_MIN=0
 ```
 
 💡 **Tip:** run with `SIZES=0` while you only want a fast overview.
@@ -299,14 +328,17 @@ The exact step list of every command is in
   (`opencode-<timestamp>.db`, copied with the read-only backup API) or, if
   `BACKUP_REMOTE` is set, uploaded to the SSH target with `rsync` after a
   checkpoint (no local temporary copy)
-- 📏 it **aborts** unless the database filesystem has the **expected compacted size**
-  (live pages + a safety margin: 10 %, at least 256 MiB) free – a plain `VACUUM` would
-  need 2×, `VACUUM INTO` only needs the copy
+- 📏 it **aborts** unless the database filesystem, `VACUUM_STAGE`, or the interactive
+  backup target can hold the **expected compacted size** (live pages + a safety margin:
+  10 %, at least 256 MiB) – a plain `VACUUM` would need 2×, `VACUUM INTO` only needs
+  the copy
 - 🗜️ it compacts with `VACUUM INTO` and only swaps the file in after the copy
   passed an `integrity_check`
-- 💬 in a terminal it **asks** when the expected compacted copy does not fit –
-  the backup-target route then needs only the actual compacted size (the old file
-  is freed first), see the next section
+- 🧪 with `VACUUM_STAGE` it can stage the temporary compacted copy on another local
+  filesystem (e.g. `/scratch`) without prompt
+- 💬 in a terminal it **asks** when the expected compacted copy fits neither on the
+  database filesystem nor in `VACUUM_STAGE` – the backup-target route then needs only
+  the actual compacted size (the old file is freed first), see the next section
 
 With `BACKUP_REMOTE` the backup step looks like this (the SSH host is only an
 example):
@@ -329,8 +361,20 @@ Backup:
 ### When the disk is too small
 
 Sometimes the compacted copy does not fit even though it is much smaller than the
-original (a 5 GiB database on a disk with 3.2 GiB free is the typical case). In a
-terminal `--vacuum` then asks:
+original (a 5 GiB database on a disk with 3.2 GiB free is the typical case).
+
+**With `VACUUM_STAGE`** (for example `/scratch/oc-prune`), `--vacuum` automatically
+uses that directory when the database filesystem is too small. It must already
+exist, be writable, be on a different filesystem than the database (so an
+unmounted scratch path cannot silently fill `/`) and have the expected compacted
+size free. The route is: checkpoint → `integrity_check` → `VACUUM INTO
+$VACUUM_STAGE/vacuum-<ts>.db` → `integrity_check` → install → `integrity_check`
+of the database. If the database filesystem can hold the **actual** copy, the copy
+is moved to `$DB.vac` and swapped atomically; otherwise the verified copy is
+`cp`-ed over the database in place and stays in the stage until the database
+passed its check. No question is asked in this route.
+
+**Without a stage** (or if it is too small), in a terminal `--vacuum` asks:
 
 ```
   before 5.00 GiB | free on disk 3.20 GiB | expected compacted ~3.60 GiB | reserve 3.96 GiB
@@ -344,16 +388,17 @@ terminal `--vacuum` then asks:
 ```
 
 On `y` the route is: checkpoint → `integrity_check` → `VACUUM INTO $BACKUP/vacuum-<ts>.db`
-→ `integrity_check` on that copy → check its **actual** size against
-`old file + free space` → `cp` it over the database (which frees the old pages first)
-→ `integrity_check` again → remove the temporary copy. The local peak is the size of
+→ `integrity_check` on that copy → check its **actual** size against the database
+filesystem: if it fits, copy to `$DB.vac` and swap atomically; otherwise `cp` it
+over the database (which frees the old pages first) → `integrity_check` again →
+remove the temporary copy only after success. The local peak is the size of
 the **compacted** copy, not old file + copy – which is exactly the space that was
 missing. If even that does not fit, the database stays untouched and the verified
 copy stays on the backup target (`cp $BACKUP/vacuum-<ts>.db …` once space is free).
 On `n` (or without a terminal, e.g. in a script) the run stops and nothing is changed.
 
-> ⚠️ During the copy the local database *is* the new file – if that copy dies halfway
-> the verified file on the backup target is the way back:
+> ⚠️ During an in-place copy the local database *is* the new file – if that copy dies
+> halfway the verified file in `$VACUUM_STAGE` or `$BACKUP` is the way back:
 > `cp $BACKUP/vacuum-<ts>.db ~/.local/share/opencode/opencode.db`
 
 What the tail of a full run looks like:
@@ -400,6 +445,12 @@ And their weight is not the messages themselves but their history: `message.upda
 events store a **full snapshot on every update** (114k snapshots of 31.5k messages ≈
 3.7 GB, while the `message` table holds only 0.24 GB).
 
+The same skew shows up after weeks without pruning: a 15 GiB database held
+880k `event` rows (≈ 12.8 GiB), 54k `message` rows (≈ 1.0 GiB) and 223k `part`
+rows (≈ 0.7 GiB), with a **freelist of 0** – there was nothing deleted to
+reclaim, so `--vacuum` alone would not have shrunk anything. The growth was
+entirely live event-snapshot history.
+
 💡 Want less than 3.3 GiB left over? Use a smaller `DAYS`, or hit one heavy directory:
 `ONLY=/path/to/heavy-project ./oc-prune-db.sh`. Removing the snapshot history itself is
 *compaction*, not vacuuming – upstream is working on that
@@ -419,7 +470,8 @@ and the V1 cleanup (`--apply` removes the stale V1 copy of each deleted session,
 `--cleanup-legacy` removes all V1 rows without a `session_v2` counterpart – both run
 through a transaction with `PRAGMA foreign_keys=ON` and only after the v2 migration is
 complete). Besides our own size cache under `~/.cache/oc-prune/`, the files under
-`$BACKUP` and the backup on `$BACKUP_REMOTE`, nothing else is created.
+`$BACKUP`, the backup on `$BACKUP_REMOTE` and a temporary copy under `$VACUUM_STAGE`
+(removed after a successful swap) are written.
 
 The `MB` values need a full scan of the `event` table (4 GiB, about 60 s) and are
 therefore cached; the key is `schema/count/max(time_created)/V1-rows` so the cache stays
@@ -442,6 +494,7 @@ cleanup. Later runs then take about **0 s** (without the directory scan).
   schema, v2 for `session_v2`/`session_message`/`session_part`
 - 🔑 read access to the database (`--vacuum`/`--cleanup-legacy` need write access to it)
 - 📐 `df`, `stat`, `pgrep` (standard coreutils / procps)
+- 🐘 with `VACUUM_STAGE`: an existing writable directory on a different filesystem than the DB
 - 🛰️ with `BACKUP_REMOTE`: `ssh` with key auth (`BatchMode=yes`), `rsync` and
   `sha256sum` on the remote, and an existing remote directory that is writable by
   the SSH user; `sqlite3` on the remote is **not** required
@@ -462,10 +515,10 @@ cleanup. Later runs then take about **0 s** (without the directory scan).
 | 🎯 `pgrep -f 'opencode'` also matches `vim opencode.json` and our own command line (`…/opencode-prune/…`) | `pgrep -x opencode` (and `-x opencode2` / the `OC_BIN` basename) |
 | 💥 a plain `VACUUM` wants twice the file size as free space and can fail halfway through | we reserve the expected compacted size (hard check before anything happens) but compact with `VACUUM INTO` + swap, so the original survives a failure – and a verified copy sits in `$BACKUP` already |
 | ☠️ a leftover `-wal` from the old file applied to the new one would corrupt it | the checkpoint empties the WAL first (checked), afterwards `-wal`/`-shm` are removed |
-| 📡 writing the backup onto an unmounted path would silently fill `/` | `$BACKUP` must already exist, otherwise the run stops before copying anything |
+| 📡 writing a backup or stage copy onto an unmounted path would silently fill `/` | `$BACKUP` must already exist, and `$VACUUM_STAGE` must exist on a different filesystem than the database; otherwise the run stops before copying anything |
 | 🛰️ remote backup target unreachable or missing | `--vacuum` aborts before the checkpoint; create the directory, make it writable by the SSH user and set up key-based SSH (`ssh-copy-id`, `BatchMode=yes`) |
 | 🧪 a raw `cp`/`rsync` of the database with a non-empty WAL is not a consistent snapshot | the remote route checkpoints the WAL first and verifies the database; with `--no-backup` you are responsible for a consistent backup yourself |
-| 📉 the disk is too small for the expected compacted copy (typical for a big database) | in a terminal `--vacuum` asks whether to compact via `$BACKUP` instead; scripts abort and have to free space themselves |
+| 📉 the disk is too small for the expected compacted copy (typical for a big database) | `--vacuum` first uses `$VACUUM_STAGE` if set; otherwise in a terminal it asks whether to compact via `$BACKUP` instead; scripts abort and have to free space themselves |
 
 ---
 

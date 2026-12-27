@@ -4,8 +4,9 @@
 # VACUUM INTO, and run_backup does the same checkpoint when BACKUP_REMOTE is set)
 # and the V1 cleanup path (run_cleanup_legacy / the targeted legacy delete in
 # run_apply remove stale V1 rows after opencode v2 migrated them). Writes go to
-# $BACKUP (exports/local backup) and $BACKUP_REMOTE (full database backup);
-# otherwise only our size cache is written.
+# $BACKUP (exports/local backup), $BACKUP_REMOTE (full database backup) and
+# $VACUUM_STAGE (temporary compacted copy); otherwise only our size cache is
+# written.
 
 declare -a OC_MISSING_DIRS=()
 APPLY=0
@@ -44,8 +45,13 @@ oc_init() {
   ROOT=${ROOT:-$HOME/Code}
   DAYS=${DAYS:-30}
   MIN=${MIN:-3}
+  WORKTREE_ROOTS=${WORKTREE_ROOTS:-}
+  WORKTREE_DAYS=${WORKTREE_DAYS:-1}
+  WORKTREE_MIN=${WORKTREE_MIN:-0}
+  PURGE_ROOTS=${PURGE_ROOTS:-}
   BACKUP=${BACKUP:-$HOME/opencode-export}
   BACKUP_REMOTE=${BACKUP_REMOTE:-}
+  VACUUM_STAGE=${VACUUM_STAGE:-}
   DB=${DB:-$HOME/.local/share/opencode/opencode.db}
   ONLY=${ONLY:-}
   SIZE_CACHE=${SIZE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/oc-prune/db-data.tsv}
@@ -66,7 +72,7 @@ load_env() {
     if [[ "$v" == \"*\" ]]; then v=${v:1:-1}; fi
     if [[ "$v" == \'*\' ]]; then v=${v:1:-1}; fi
     case "$k" in
-      ROOT|DAYS|MIN|BACKUP|BACKUP_REMOTE|DB|ONLY|SIZES|SIZE_CACHE|OC_BIN)
+      ROOT|DAYS|MIN|WORKTREE_ROOTS|WORKTREE_DAYS|WORKTREE_MIN|PURGE_ROOTS|BACKUP|BACKUP_REMOTE|VACUUM_STAGE|DB|ONLY|SIZES|SIZE_CACHE|OC_BIN)
         if [[ -z "${!k:-}" ]]; then printf -v "$k" '%s' "$v"; fi ;;
     esac
   done < "$f"
@@ -87,7 +93,9 @@ Usage: $0 [--apply] [--vacuum] [--cleanup-legacy] [--no-backup]
   --apply       export each session to \$BACKUP, then delete it
   --vacuum      full backup of the database, then compact it
                 (opencode must be closed, needs the expected compacted size free;
-                in a terminal it can compact via \$BACKUP if the disk is too small)
+                with VACUUM_STAGE set, a temporary copy there can bridge missing
+                space on the database filesystem; in a terminal it can compact
+                via \$BACKUP if both are too small)
   --cleanup-legacy
                 full backup, then delete the stale V1 rows that remain after
                 opencode v2 migrated the database (V1 sessions without a
@@ -97,9 +105,12 @@ Usage: $0 [--apply] [--vacuum] [--cleanup-legacy] [--no-backup]
   BACKUP_REMOTE  [user@]host:/absolute/path – with --vacuum/--cleanup-legacy the
                  full database copy is uploaded there via ssh/rsync instead of
                  \$BACKUP
+  VACUUM_STAGE   existing directory on a different filesystem for a temporary
+                 compacted copy when the database filesystem is too small
 
 Configuration: environment variable -> .env -> default
-  ROOT DAYS MIN BACKUP BACKUP_REMOTE DB ONLY SIZES SIZE_CACHE OC_BIN
+  ROOT DAYS MIN WORKTREE_ROOTS WORKTREE_DAYS WORKTREE_MIN PURGE_ROOTS
+  BACKUP BACKUP_REMOTE VACUUM_STAGE DB ONLY SIZES SIZE_CACHE OC_BIN
 EOF
 }
 
@@ -511,16 +522,35 @@ print_table() {
   local sessions=$1
 
   printf '\nRule: older than %s days, keep at least %s per directory\n' "$DAYS" "$MIN"
+  if [[ -n "$WORKTREE_ROOTS" ]]; then
+    printf 'Rule: worktrees (%s), older than %s days, keep at least %s\n' \
+      "$WORKTREE_ROOTS" "$WORKTREE_DAYS" "$WORKTREE_MIN"
+  fi
+  if [[ -n "$PURGE_ROOTS" ]]; then
+    printf 'Rule: purge (%s), keep nothing\n' "$PURGE_ROOTS"
+  fi
   printf 'Rule: missing directory, keep nothing\n'
-  printf 'Cutoff: %s\n\n' "$(date -d "-$DAYS days" +%F)"
-  printf '%-45s %6s %11s %11s %8s %9s %7s\n' \
+  printf 'Cutoff: %s\n' "$(date -d "-$DAYS days" +%F)"
+  if [[ -n "$WORKTREE_ROOTS" ]]; then
+    printf 'Worktree cutoff: %s\n' "$(date -d "-$WORKTREE_DAYS days" +%F)"
+  fi
+  printf '\n'
+  printf '%-45s %6s %11s %11s %8s %9s %8s\n' \
     DIRECTORY COUNT NEWEST OLDEST DELETE MB NOTE
 
   printf '%s' "$sessions" | jq -r \
     --argjson c "$CUTOFF" --argjson m "$MIN" \
+    --argjson wc "$WT_CUTOFF" --argjson wm "$WORKTREE_MIN" --arg wr "$WORKTREE_ROOTS" \
+    --arg pr "$PURGE_ROOTS" \
     --argjson miss "$OC_MISSING" --arg root "$ROOT" \
     --rawfile mb "$TMP/sizes.tsv" '
-    (if ($mb | length) > 0
+    def is_wt($d; $roots):
+      $roots | map(. as $r | $d == $r or ($d | startswith($r + "/"))) | any;
+    def is_purge($d; $roots):
+      $roots | map(. as $r | $d == $r or ($d | startswith($r + "/"))) | any;
+    ($wr | split(":") | map(sub("/+$"; "")) | map(select(length > 0))) as $wroots
+    | ($pr | split(":") | map(sub("/+$"; "")) | map(select(length > 0))) as $proots
+    | (if ($mb | length) > 0
      then ($mb | split("\n") | map(select(length > 0) | split("\t")
            | {key: .[0], value: (.[1] | tonumber)}) | from_entries)
      else {} end) as $sz
@@ -532,22 +562,37 @@ print_table() {
         ($s[0].updated / 1000 | floor | strftime("%F")),
         ($s[-1].updated / 1000 | floor | strftime("%F")),
         (if ($miss | index($d)) then ($s | length)
+         elif is_purge($d; $proots) then ($s | length)
+         elif is_wt($d; $wroots) then ($s[$wm:] | map(select(.updated < $wc)) | length)
          else ($s[$m:] | map(select(.updated < $c)) | length) end),
         (if $sz[$d] then ($sz[$d] | tostring) else "-" end),
         (if ($miss | index($d)) then "missing"
+         elif is_purge($d; $proots) then "purge"
+         elif is_wt($d; $wroots) then "worktree"
          elif ($d == $root or ($d | startswith($root + "/"))) then ""
          else "outside" end) ]
     | @tsv' |
-    awk -F'\t' '{printf "%-45s %6s %11s %11s %8s %9s %7s\n",$1,$2,$3,$4,$5,$6,$7}'
+    awk -F'\t' '{printf "%-45s %6s %11s %11s %8s %9s %8s\n",$1,$2,$3,$4,$5,$6,$7}'
 
   local tot_n=0 tot_dirs=0 tot_k=0
   read -r tot_n tot_dirs tot_k < <(printf '%s' "$sessions" | jq -r \
-    --argjson c "$CUTOFF" --argjson m "$MIN" --argjson miss "$OC_MISSING" '
-    group_by(.directory)
+    --argjson c "$CUTOFF" --argjson m "$MIN" \
+    --argjson wc "$WT_CUTOFF" --argjson wm "$WORKTREE_MIN" --arg wr "$WORKTREE_ROOTS" \
+    --arg pr "$PURGE_ROOTS" \
+    --argjson miss "$OC_MISSING" '
+    def is_wt($d; $roots):
+      $roots | map(. as $r | $d == $r or ($d | startswith($r + "/"))) | any;
+    def is_purge($d; $roots):
+      $roots | map(. as $r | $d == $r or ($d | startswith($r + "/"))) | any;
+    ($wr | split(":") | map(sub("/+$"; "")) | map(select(length > 0))) as $wroots
+    | ($pr | split(":") | map(sub("/+$"; "")) | map(select(length > 0))) as $proots
+    | group_by(.directory)
     | [ (map(length) | add // 0),
         length,
         (map((.[0].directory) as $d
              | if ($miss | index($d)) then length
+               elif is_purge($d; $proots) then length
+               elif is_wt($d; $wroots) then (sort_by(-.updated) | .[$wm:] | map(select(.updated < $wc)) | length)
                else (sort_by(-.updated) | .[$m:] | map(select(.updated < $c)) | length)
                end) | add // 0) ]
     | @tsv') || true
@@ -768,11 +813,22 @@ run_apply() {
     echo "Cannot create backup directory: $BACKUP" >&2; exit 1; }
 
   printf '%s' "$sessions" | jq -r \
-    --argjson c "$CUTOFF" --argjson m "$MIN" --argjson miss "$OC_MISSING" '
-    group_by(.directory)[]
+    --argjson c "$CUTOFF" --argjson m "$MIN" \
+    --argjson wc "$WT_CUTOFF" --argjson wm "$WORKTREE_MIN" --arg wr "$WORKTREE_ROOTS" \
+    --arg pr "$PURGE_ROOTS" \
+    --argjson miss "$OC_MISSING" '
+    def is_wt($d; $roots):
+      $roots | map(. as $r | $d == $r or ($d | startswith($r + "/"))) | any;
+    def is_purge($d; $roots):
+      $roots | map(. as $r | $d == $r or ($d | startswith($r + "/"))) | any;
+    ($wr | split(":") | map(sub("/+$"; "")) | map(select(length > 0))) as $wroots
+    | ($pr | split(":") | map(sub("/+$"; "")) | map(select(length > 0))) as $proots
+    | group_by(.directory)[]
     | sort_by(-.updated) as $s
     | ($s[0].directory) as $d
     | (if ($miss | index($d)) then $s
+       elif is_purge($d; $proots) then $s
+       elif is_wt($d; $wroots) then ($s[$wm:] | map(select(.updated < $wc)))
        else ($s[$m:] | map(select(.updated < $c))) end)[]
     | [.id, .directory] | @tsv' > "$TMP/targets"
 
@@ -955,6 +1011,156 @@ vacuum_need() {
   OC_VAC_NEED=$(( OC_VAC_LIVE + OC_VAC_MARGIN ))
 }
 
+# SQL string literal with single quotes doubled
+sql_quote() { local s=${1//\'/\'\'}; printf "'%s'" "$s"; }
+
+# VACUUM_STAGE must already exist, be writable, sit on a different filesystem
+# than the database (otherwise an unmounted /scratch would fill /) and have
+# room for the expected compacted copy.
+vacuum_stage_ok() {
+  local need=$1 dbdev stagedev savail
+  if [[ ! -d "$VACUUM_STAGE" ]]; then
+    printf '  VACUUM_STAGE is not an existing directory: %s\n' "$VACUUM_STAGE" >&2
+    return 1
+  fi
+  if [[ ! -w "$VACUUM_STAGE" ]]; then
+    printf '  VACUUM_STAGE is not writable: %s\n' "$VACUUM_STAGE" >&2
+    return 1
+  fi
+  dbdev=$(stat -c '%d' "$(dirname "$DB")") || return 1
+  stagedev=$(stat -c '%d' "$VACUUM_STAGE") || return 1
+  if [[ "$dbdev" == "$stagedev" ]]; then
+    printf '  VACUUM_STAGE must be on a different filesystem than the database: %s\n' \
+      "$VACUUM_STAGE" >&2
+    return 1
+  fi
+  savail=$(oc_free_bytes "$VACUUM_STAGE")
+  if [[ "${savail:-0}" -lt "$need" ]]; then
+    printf '  VACUUM_STAGE %s is too small: %s free, %s reserve needed.\n' \
+      "$VACUUM_STAGE" "$(fmt_b "${savail:-0}")" "$(fmt_b "$need")" >&2
+    return 1
+  fi
+  printf '  VACUUM_STAGE %s: %s free, reserve %s\n' \
+    "$VACUUM_STAGE" "$(fmt_b "$savail")" "$(fmt_b "$need")"
+}
+
+# write a verified compacted copy to dest (which must not exist yet)
+vacuum_write_copy() {
+  local dest=$1 note=${2:-} chk
+  vacuum_prepare || return 1
+  printf '  VACUUM INTO %s%s … ' "$dest" "${note:+ ($note)}"
+  if ! sqlw "VACUUM INTO $(sql_quote "$dest");" >/dev/null; then
+    printf 'FAILED\n' >&2
+    rm -f -- "$dest"
+    printf '  Original database untouched.\n' >&2
+    return 1
+  fi
+  echo done
+  printf '  integrity check of the copy … '
+  chk=$(sqlite3 -readonly "$dest" 'PRAGMA integrity_check;') || chk=''
+  if [[ "$chk" != "ok" ]]; then
+    printf 'FAILED (%s) – database untouched.\n' "$chk" >&2
+    rm -f -- "$dest" "$dest-wal" "$dest-shm"
+    return 1
+  fi
+  echo ok
+  rm -f -- "$dest-wal" "$dest-shm"
+}
+
+# install a verified compacted copy at src over $DB. Prefer the atomic swap via
+# $DB.vac when the database filesystem can hold the copy itself; otherwise cp
+# truncates the old file first. The verified source copy stays until the
+# database passed integrity_check.
+vacuum_install_copy() {
+  local src=$1 file_b=$2 avail=$3 label=${4:-copy}
+  local csize extra tmp="$DB.vac" chk after
+  csize=$(stat -c%s "$src") || return 1
+
+  if [[ "${avail:-0}" -ge "$csize" ]]; then
+    if [[ -e "$tmp" ]]; then
+      printf '  Refusing: %s already exists – remove it first.\n' "$tmp" >&2
+      return 1
+    fi
+    printf '  copying the verified compacted copy from %s to %s … ' \
+      "$label" "$(basename "$tmp")"
+    if ! cp -f -- "$src" "$tmp"; then
+      printf 'FAILED\n' >&2
+      rm -f -- "$tmp"
+      printf '  Original database untouched. The verified copy stays at:\n  %s\n' "$src" >&2
+      return 1
+    fi
+    echo done
+    printf '  integrity check of the copy … '
+    chk=$(sqlite3 -readonly "$tmp" 'PRAGMA integrity_check;') || chk=''
+    if [[ "$chk" != "ok" ]]; then
+      printf 'FAILED (%s) – original untouched.\n' "$chk" >&2
+      rm -f -- "$tmp" "$tmp-wal" "$tmp-shm"
+      printf '  The verified copy stays at:\n  %s\n' "$src" >&2
+      return 1
+    fi
+    echo ok
+    rm -f -- "$tmp-wal" "$tmp-shm"
+    mv -f -- "$tmp" "$DB"
+    rm -f -- "$DB-wal" "$DB-shm"
+    sqlw 'PRAGMA journal_mode=WAL;' >/dev/null || true
+    after=$(stat -c%s "$DB")
+    printf '  after  %s (freed %s)\n' \
+      "$(fmt_b "$after")" "$(fmt_b "$(( file_b - after ))")"
+    return 0
+  fi
+
+  # cp truncates the database first: the space it occupies becomes free, so only
+  # a compacted copy bigger than file_b + avail would not fit
+  extra=$(( csize > file_b ? csize - file_b : 0 ))
+  if (( extra > avail )); then
+    printf '  Not enough free space locally: the compacted copy is %s, the old\n' \
+      "$(fmt_b "$csize")" >&2
+    printf '  file frees %s and %s is free – %s short.\n' \
+      "$(fmt_b "$file_b")" "$(fmt_b "$avail")" \
+      "$(fmt_b "$(( extra - avail ))")" >&2
+    printf '  Database untouched. The verified copy stays at:\n  %s\n' "$src" >&2
+    printf '  free the space, then: cp %s %s\n' "$src" "$DB" >&2
+    return 1
+  fi
+
+  printf '  copying it back over %s (in place) … ' "$(basename "$DB")"
+  if ! cp -f -- "$src" "$DB"; then
+    printf 'FAILED – restore with: cp %s %s\n' "$src" "$DB" >&2
+    return 1
+  fi
+  echo done
+
+  # the emptied WAL/SHM belong to the old file, never reuse them
+  rm -f -- "$DB-wal" "$DB-shm"
+
+  printf '  integrity check of the database … '
+  chk=$(sqlw 'PRAGMA integrity_check;') || chk=''
+  if [[ "$chk" != "ok" ]]; then
+    printf 'FAILED (%s)\n' "$chk" >&2
+    printf '  restore it with: cp %s %s\n' "$src" "$DB" >&2
+    return 1
+  fi
+  echo ok
+  sqlw 'PRAGMA journal_mode=WAL;' >/dev/null || true
+
+  after=$(stat -c%s "$DB")
+  printf '  after  %s (freed %s)\n' \
+    "$(fmt_b "$after")" "$(fmt_b "$(( file_b - after ))")"
+}
+
+run_vacuum_stage() {
+  local file_b=$1 avail=$2 dest
+  dest="$VACUUM_STAGE/vacuum-$(date +%Y%m%d-%H%M%S).db"
+  if [[ -e "$dest" ]]; then
+    printf '  Refusing: %s already exists – remove it first.\n' "$dest" >&2
+    return 1
+  fi
+  vacuum_write_copy "$dest" "temporary, in $VACUUM_STAGE" || return 1
+  vacuum_install_copy "$dest" "$file_b" "$avail" "$VACUUM_STAGE" || return 1
+  rm -f -- "$dest" "$dest-wal" "$dest-shm"
+  printf '  (temporary copy in %s removed)\n' "$VACUUM_STAGE"
+}
+
 run_vacuum() {
   printf '\nVacuum:\n'
   if ! db_readable; then
@@ -984,6 +1190,10 @@ run_vacuum() {
       "$(fmt_b "$OC_VAC_LIVE")" "$(fmt_b "$need")" >&2
     printf '  only %s is free on the database filesystem.\n' \
       "$(fmt_b "${avail:-0}")" >&2
+    if [[ -n "${VACUUM_STAGE:-}" ]] && vacuum_stage_ok "$need"; then
+      run_vacuum_stage "$file_b" "$avail"
+      return $?
+    fi
     # only --vacuum ever gets here, and only a terminal is asked – scripted
     # runs must free the space themselves (OC_PROMPT=1 forces the question)
     if [[ -t 0 || "${OC_PROMPT:-}" == "1" ]] && [[ -d "$BACKUP" ]]; then
@@ -1016,7 +1226,7 @@ run_vacuum() {
   vacuum_prepare || return 1
 
   printf '  VACUUM INTO %s … ' "$(basename "$tmp")"
-  if ! sqlw "VACUUM INTO '$tmp';" >/dev/null; then
+  if ! sqlw "VACUUM INTO $(sql_quote "$tmp");" >/dev/null; then
     printf 'FAILED\n' >&2
     rm -f "$tmp"
     printf '  Original database untouched. Free space or use the backup target route.\n' >&2
@@ -1042,13 +1252,14 @@ run_vacuum() {
     "$(fmt_b "$after")" "$(fmt_b "$(( file_b - after ))")"
 }
 
-# fallback when the database filesystem is too small: write the compacted copy
-# to the backup target and copy it back over the database. "cp" truncates its
-# target first, so the old file is freed before the compacted copy is written –
-# locally only what exceeds file_b + avail is missing. The verified copy on the
-# backup target stays until the local one passed its check.
+# fallback when both the database filesystem and VACUUM_STAGE are too small:
+# write the compacted copy to the backup target and copy it back over the
+# database. "cp" truncates its target first, so the old file is freed before the
+# compacted copy is written – locally only what exceeds file_b + avail is
+# missing. The verified copy on the backup target stays until the local one
+# passed its check.
 run_vacuum_remote() {
-  local file_b=$1 avail=$2 dest navail chk after csize extra
+  local file_b=$1 avail=$2 dest navail
   dest="$BACKUP/vacuum-$(date +%Y%m%d-%H%M%S).db"
 
   navail=$(oc_free_bytes "$BACKUP")
@@ -1062,58 +1273,8 @@ run_vacuum_remote() {
     return 1
   fi
 
-  vacuum_prepare || return 1
-
-  printf '  VACUUM INTO %s (over the network, this takes a while) … ' "$dest"
-  sqlw "VACUUM INTO '$dest';" >/dev/null
-  echo done
-
-  printf '  integrity check of the copy … '
-  chk=$(sqlite3 -readonly "$dest" 'PRAGMA integrity_check;') || chk=''
-  if [[ "$chk" != "ok" ]]; then
-    printf 'FAILED (%s) – database untouched.\n' "$chk" >&2
-    return 1
-  fi
-  echo ok
-
-  # cp truncates the database first: the space it occupies becomes free, so only
-  # a compacted copy bigger than file_b + avail would not fit
-  csize=$(stat -c%s "$dest")
-  extra=$(( csize > file_b ? csize - file_b : 0 ))
-  if (( extra > avail )); then
-    printf '  Not enough free space locally: the compacted copy is %s, the old\n' \
-      "$(fmt_b "$csize")" >&2
-    printf '  file frees %s and %s is free – %s short.\n' \
-      "$(fmt_b "$file_b")" "$(fmt_b "$avail")" \
-      "$(fmt_b "$(( extra - avail ))")" >&2
-    printf '  Database untouched. The verified copy stays at:\n  %s\n' "$dest" >&2
-    printf '  free the space, then: cp %s %s\n' "$dest" "$DB" >&2
-    return 1
-  fi
-
-  printf '  copying it back over %s … ' "$(basename "$DB")"
-  if ! cp -f "$dest" "$DB"; then
-    printf 'FAILED – restore with: cp %s %s\n' "$dest" "$DB" >&2
-    return 1
-  fi
-  echo done
-
-  # the emptied WAL/SHM belong to the old file, never reuse them
-  rm -f "$DB-wal" "$DB-shm"
-
-  printf '  integrity check of the database … '
-  chk=$(sqlw 'PRAGMA integrity_check;') || chk=''
-  if [[ "$chk" != "ok" ]]; then
-    printf 'FAILED (%s)\n' "$chk" >&2
-    printf '  restore it with: cp %s %s\n' "$dest" "$DB" >&2
-    return 1
-  fi
-  echo ok
-  sqlw 'PRAGMA journal_mode=WAL;' >/dev/null || true
-
-  after=$(stat -c%s "$DB")
-  printf '  after  %s (freed %s)\n' \
-    "$(fmt_b "$after")" "$(fmt_b "$(( file_b - after ))")"
-  rm -f "$dest"
+  vacuum_write_copy "$dest" "over the network, this takes a while" || return 1
+  vacuum_install_copy "$dest" "$file_b" "$avail" "$BACKUP" || return 1
+  rm -f -- "$dest" "$dest-wal" "$dest-shm"
   printf '  (temporary copy at the backup target removed)\n'
 }

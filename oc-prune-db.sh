@@ -8,6 +8,7 @@ oc_init
 oc_args "$@"
 
 CUTOFF=$(( ($(date +%s) - DAYS * 86400) * 1000 ))
+WT_CUTOFF=$(( ($(date +%s) - WORKTREE_DAYS * 86400) * 1000 ))
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
